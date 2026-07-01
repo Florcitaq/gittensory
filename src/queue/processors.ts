@@ -203,6 +203,7 @@ import {
 import {
   isGlobalAgentPause,
   resolveAgentActionMode,
+  resolveAgentPermissionReadiness,
 } from "../settings/agent-execution";
 import {
   SWEEP_FANOUT_DEDUP_MS,
@@ -3379,33 +3380,76 @@ async function processGitHubWebhook(
             agentDryRun: settings.agentDryRun,
           });
           if (draftMode === "live") {
-            const codes = block.blockerCodes.join(", ");
-            await createIssueComment(
+            // Write-permission readiness (#2134): this close bypasses executeAgentMaintenanceActions entirely
+            // (the whole point is to enforce the gate verdict against the CURRENT headSha even though the PR
+            // was converted to draft), so it never got the standard pipeline's step-6 PR_WRITE_CLASSES guard.
+            // Without this, a revoked/never-consented pull_requests:write grant would still attempt the close,
+            // get a 403 from GitHub, and have it silently swallowed by the .catch() below — with the audit
+            // event still recorded as "completed" as if the close actually happened.
+            const draftDodgeInstallation = await getInstallation(
               env,
               installationId,
-              repoFullName,
-              pr.number,
-              `Gate verdict stands for this commit — converting to draft does not reset the review. Re-submit a new PR with the issues addressed${codes ? ` (${codes})` : ""}.`,
-            ).catch(() => undefined);
-            await closePullRequest(
-              env,
-              installationId,
-              repoFullName,
-              pr.number,
-            ).catch(() => undefined);
-            await recordAuditEvent(env, {
-              eventType: "github_app.draft_dodge_closed",
-              actor: "gittensory",
-              targetKey: `${repoFullName}#${pr.number}`,
-              outcome: "completed",
-              detail: `closed draft-dodge attempt by ${pr.authorLogin ?? "unknown"} — prior gate failure on headSha ${pr.headSha} stands`,
-              metadata: {
-                deliveryId,
+            ).catch(
+              /* v8 ignore next -- a D1 read hiccup here is defensive; upsertInstallation already ran
+               * unconditionally earlier in this same handler for every webhook, so a genuinely-missing/unreadable
+               * row is not reachable through the normal webhook path exercised by tests. */
+              () => null,
+            );
+            /* v8 ignore next -- draftDodgeInstallation is only null on the read failure above (untestable in
+             * isolation, see the ignore comment there); a synced installation always has a permissions object. */
+            const draftDodgeInstallationPermissions = draftDodgeInstallation?.permissions ?? null;
+            const draftDodgePermissionReadiness = resolveAgentPermissionReadiness({
+              autonomy: settings.autonomy,
+              installationPermissions: draftDodgeInstallationPermissions,
+            });
+            if (draftDodgePermissionReadiness !== "ready") {
+              /* v8 ignore next -- a deleted-account PR yields a null author login; the fallback is defensive */
+              const draftDodgeAuthor = pr.authorLogin ?? "unknown";
+              await recordAuditEvent(env, {
+                eventType: "github_app.draft_dodge_closed",
+                actor: "gittensory",
+                targetKey: `${repoFullName}#${pr.number}`,
+                outcome: "denied",
+                detail: `denied draft-dodge close for ${draftDodgeAuthor} — pull_requests: write not granted`,
+                metadata: {
+                  deliveryId,
+                  repoFullName,
+                  headSha: pr.headSha,
+                  blockerCodes: block.blockerCodes,
+                },
+              }).catch(
+                /* v8 ignore next -- fail-safe: an audit write failure never blocks the handler */
+                () => undefined,
+              );
+            } else {
+              const codes = block.blockerCodes.join(", ");
+              await createIssueComment(
+                env,
+                installationId,
                 repoFullName,
-                headSha: pr.headSha,
-                blockerCodes: block.blockerCodes,
-              },
-            }).catch(() => undefined);
+                pr.number,
+                `Gate verdict stands for this commit — converting to draft does not reset the review. Re-submit a new PR with the issues addressed${codes ? ` (${codes})` : ""}.`,
+              ).catch(() => undefined);
+              await closePullRequest(
+                env,
+                installationId,
+                repoFullName,
+                pr.number,
+              ).catch(() => undefined);
+              await recordAuditEvent(env, {
+                eventType: "github_app.draft_dodge_closed",
+                actor: "gittensory",
+                targetKey: `${repoFullName}#${pr.number}`,
+                outcome: "completed",
+                detail: `closed draft-dodge attempt by ${pr.authorLogin ?? "unknown"} — prior gate failure on headSha ${pr.headSha} stands`,
+                metadata: {
+                  deliveryId,
+                  repoFullName,
+                  headSha: pr.headSha,
+                  blockerCodes: block.blockerCodes,
+                },
+              }).catch(() => undefined);
+            }
           } else if (draftMode === "dry_run") {
             /* v8 ignore next -- a deleted-account PR yields a null author login; the fallback is defensive */
             const draftAuthor = pr.authorLogin ?? "unknown";
